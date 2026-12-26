@@ -1,7 +1,8 @@
 data:
   dataset: wikisql
   train_path: data/wikisql/train.jsonl
-  dev_path: data/wikisql/dev.jsonl
+  official_dev_path: data/wikisql/dev.jsonl
+  split_seed: 42
   tables_path: data/wikisql
   db_root: data/wikisql/databases
 training:

@@ -38,13 +38,21 @@ def add_schema_negatives(targets, record, config):
     return targets
 
 
+def check_references(records, config, validation=()):
+    failures = []
+    for split, rows in (("fit", records), ("internal validation", validation)):
+        for record in rows:
+            reference = validate_sql(record["query"], record["schema"], record["db_path"], timeout=config.evaluation.timeout, require_denotation=False)
+            if not reference["ok"]:
+                failures.append(f"{split} {record['id']} ({reference['category']})")
+    if failures:
+        raise ValueError(f"{len(failures)} invalid reference SQL records: " + ", ".join(failures))
+
+
 def collect_corpus(model, tokenizer, teacher, records, config, output_dir=None):
+    check_references(records, config)
     output = Path(output_dir or config.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    for record in records:
-        reference = validate_sql(record["query"], record["schema"], record["db_path"], timeout=config.evaluation.timeout, require_denotation=False)
-        if not reference["ok"]:
-            raise ValueError(f"invalid reference SQL for {record_key(record)}")
     identities = {
         "dataset": dataset_identity(records),
         "student": student_identity(model),

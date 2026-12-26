@@ -12,12 +12,13 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset, Sampler
 from .config import Config
-from .corpus import collect_corpus, dataset_identity, load_corpus
+from .corpus import check_references, collect_corpus, dataset_identity, load_corpus
 from .data import collate_records, encode_record, load_records
 from .engine import TrainingObjective
 from .inference import ExecutionEvaluator, predict_records
 from .model import ReDiSQLModel
 from .runtime import Runtime, atomic_checkpoint, autocast_context, load_checkpoint, seed_everything
+from .splits import load_training_splits
 from .storage import file_fingerprint, write_json
 from .teacher import FrozenTeacher, tokenizer_identity
 
@@ -134,7 +135,7 @@ def _restore_optimizer(optimizer, student, value, device):
                 group[key] = item
 
 
-def _save(path, student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, data_identity, tokenizer_id, corpus_path, teacher_id):
+def _save(path, student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, data_identity, validation_id, tokenizer_id, corpus_path, teacher_id):
     rng = _rng_state()
     states = [None] * runtime.world_size if runtime.master else None
     if runtime.world_size > 1:
@@ -146,7 +147,7 @@ def _save(path, student, optimizer, scheduler, scaler, runtime, config, epoch, g
             "config": config.to_dict(), "model": student.state_dict(), "auxiliary": student.auxiliary,
             "optimizer": _optimizer_state(optimizer, student), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
             "epoch": epoch, "global_step": global_step, "best_score": best, "bad_epochs": bad_epochs,
-            "dataset_identity": data_identity, "tokenizer_identity": tokenizer_id, "rng": states,
+            "dataset_identity": data_identity, "validation_identity": validation_id, "tokenizer_identity": tokenizer_id, "rng": states,
             "teacher_identity": teacher_id,
             "world_size": runtime.world_size,
             "corpus_path": str(corpus_path) if corpus_path else None,
@@ -155,7 +156,9 @@ def _save(path, student, optimizer, scheduler, scaler, runtime, config, epoch, g
     on_master(runtime, save)
 
 
-def _check_resume(payload, config, data_id, tokenizer_id):
+def _check_resume(payload, config, data_id, validation_id, tokenizer_id):
+    if payload.get("validation_identity") != validation_id:
+        raise ValueError("checkpoint internal validation data differs or was not recorded")
     if payload["dataset_identity"] != data_id or payload["tokenizer_identity"] != tokenizer_id:
         raise ValueError("checkpoint data or tokenizer differs from this run")
     previous = Config.from_dict(payload["config"])
@@ -181,10 +184,20 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
     runtime = Runtime(config.training.device)
     try:
         seed_everything(config.training.seed, config.training.deterministic)
-        raw_train = train_records if train_records is not None else read_dataset(config, config.data.train_path)
-        raw_dev = dev_records if dev_records is not None else read_dataset(config, config.data.dev_path)
-        if not raw_train or not raw_dev:
-            raise ValueError("training and development sets must be nonempty")
+        if train_records is None and dev_records is None:
+            raw_train, validation, split = load_training_splits(config)
+        else:
+            if not train_records or not dev_records:
+                raise ValueError("supply both fitting and internal validation records")
+            raw_train, validation = train_records, dev_records
+            ids = lambda rows: [(row["dataset"], str(row["id"])) for row in rows]
+            fit_ids, validation_ids = ids(raw_train), ids(validation)
+            if len(set(fit_ids + validation_ids)) != len(fit_ids) + len(validation_ids):
+                raise ValueError("training and internal validation IDs must be unique and disjoint")
+            split = {"mode": "in_memory", "fit_ids": fit_ids, "validation_ids": validation_ids}
+        if config.training.method == "redisql" and checkpoint is None:
+            on_master(runtime, lambda: check_references(raw_train, config, validation))
+        validation_id = dataset_identity(validation)
         tokenizer = tokenizer or load_tokenizer(config)
         records = prepare_records(config, raw_train, tokenizer)
         identity = dataset_identity(records)
@@ -198,7 +211,7 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
         if phase != "warmup" and config.training.selection_start_epoch > config.training.epochs:
             raise ValueError("selection_start_epoch exceeds the training duration")
         if payload:
-            _check_resume(payload, config, identity, tokenizer_id)
+            _check_resume(payload, config, identity, validation_id, tokenizer_id)
             saved = {name: value for name, value in payload["model"].items() if name in student.state_dict()}
             result = student.load_state_dict(saved, strict=False)
             if any(not name.startswith(("question_projection.", "schema_projection.", "node_classifier.", "edge_classifier.")) for name in result.missing_keys):
@@ -244,6 +257,7 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
         def initialize_output():
             output.mkdir(parents=True, exist_ok=True)
             config.save(output / "config.json")
+            write_json(output / "split_manifest.json", split)
             if hasattr(tokenizer, "save_pretrained"):
                 tokenizer.save_pretrained(output / "tokenizer")
             write_json(output / "runtime.json", {"torch": torch.__version__, "device": str(runtime.device), "world_size": runtime.world_size, "effective_batch_size": config.training.effective_batch_size, "parameters": student.parameter_counts()})
@@ -267,7 +281,7 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
         evaluator = None
         def initialize_evaluator():
             nonlocal evaluator
-            evaluator = ExecutionEvaluator(raw_dev, config)
+            evaluator = ExecutionEvaluator(validation, config)
         if phase != "warmup":
             on_master(runtime, initialize_evaluator)
         repairs = {}
@@ -325,38 +339,37 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
             totals = runtime.sum(totals).cpu().tolist()
             entry = {"epoch": epoch, "global_step": global_step, "examples": int(totals[-1]), **{name: totals[index] / max(1, totals[-1]) for index, name in enumerate(("total", "sft", "kd", "repair", "schema", "ast"))}}
             improved = False
-            if phase != "warmup":
+            if phase != "warmup" and epoch >= config.training.selection_start_epoch:
                 def evaluate():
-                    predictions = predict_records(student, tokenizer, raw_dev, config)
+                    predictions = predict_records(student, tokenizer, validation, config)
                     result = evaluator.evaluate(predictions)
                     return {key: value for key, value in result.items() if key != "outcomes"}
                 result = on_master(runtime, evaluate)
-                entry["development"] = result
-                if epoch >= config.training.selection_start_epoch:
-                    score = result["execution_accuracy"]
-                    improved = best is None or score > best
-                    if improved:
-                        best, bad_epochs = score, 0
-                    else:
-                        bad_epochs += 1
+                entry["internal_validation"] = result
+                score = result["execution_accuracy"]
+                improved = best is None or score > best
+                if improved:
+                    best, bad_epochs = score, 0
+                else:
+                    bad_epochs += 1
             def save_history():
                 with history_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(entry, allow_nan=False) + "\n")
                 print(json.dumps(entry, allow_nan=False), flush=True)
             on_master(runtime, save_history)
             if epoch == config.training.warmup_epochs:
-                _save(output / "warmup.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, tokenizer_id, None, teacher_id)
+                _save(output / "warmup.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, validation_id, tokenizer_id, None, teacher_id)
             if improved:
-                _save(output / "best.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, tokenizer_id, corpus_file, teacher_id)
+                _save(output / "best.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, validation_id, tokenizer_id, corpus_file, teacher_id)
                 def export_student():
                     student.export_backbone(output / "student.pt")
                 on_master(runtime, export_student)
-            _save(output / "last.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, tokenizer_id, corpus_file, teacher_id)
+            _save(output / "last.pt", student, optimizer, scheduler, scaler, runtime, config, epoch, global_step, best, bad_epochs, identity, validation_id, tokenizer_id, corpus_file, teacher_id)
             if phase != "warmup" and bad_epochs >= config.training.patience:
                 break
         def finish():
             elapsed = time.perf_counter() - started
-            summary = {"output_dir": str(output), "phase": phase, "start_epoch": start, "last_epoch": epoch, "resumed_from": str(checkpoint) if checkpoint else None, "checkpoint": str(output / ("warmup.pt" if phase == "warmup" else "best.pt")), "best_execution_accuracy": best, "global_step": global_step, "wall_time_seconds": elapsed, "training_process_gpu_hours": elapsed * runtime.world_size / 3600 if runtime.device.type == "cuda" else 0.0, "gpu_hour_scope": "training_worker_devices", "teacher_service_gpu_hours": None, "database_cpu_core_hours": None}
+            summary = {"output_dir": str(output), "phase": phase, "start_epoch": start, "last_epoch": epoch, "resumed_from": str(checkpoint) if checkpoint else None, "checkpoint": str(output / ("warmup.pt" if phase == "warmup" else "best.pt")), "selection_split": "internal_validation", "fit_examples": len(records), "validation_examples": len(validation), "best_execution_accuracy": best, "global_step": global_step, "wall_time_seconds": elapsed, "training_process_gpu_hours": elapsed * runtime.world_size / 3600 if runtime.device.type == "cuda" else 0.0, "gpu_hour_scope": "training_worker_devices", "teacher_service_gpu_hours": None, "database_cpu_core_hours": None}
             write_json(output / "training_summary.json", summary)
             return summary
         return on_master(runtime, finish)

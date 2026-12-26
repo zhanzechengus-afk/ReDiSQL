@@ -29,6 +29,9 @@ def test_every_production_config_explicitly_pins_the_repair_schedule(path):
     assert raw["training"]["warmup_epochs"] == 10
     assert raw["training"]["selection_start_epoch"] == 11
     config = Config.load(path)
+    assert config.data.validation_path is None
+    assert config.data.split_manifest is None
+    assert config.data.split_seed == 42
     assert config.training.warmup_epochs == 10
     assert config.training.selection_start_epoch == 11
     assert config.training.epochs == 20
@@ -45,7 +48,7 @@ def test_wikisql_paths_are_unchanged_by_the_schedule_update():
     config = Config.load(CONFIG_DIRECTORY / "wikisql.yaml")
     assert config.data.dataset == "wikisql"
     assert config.data.train_path == "data/wikisql/train.jsonl"
-    assert config.data.dev_path == "data/wikisql/dev.jsonl"
+    assert config.data.official_dev_path == "data/wikisql/dev.jsonl"
     assert config.data.tables_path == "data/wikisql"
     assert config.data.db_root == "data/wikisql/databases"
     assert config.output_dir == "runs/wikisql"

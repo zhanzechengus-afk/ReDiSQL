@@ -9,6 +9,7 @@ from .corpus import collect_corpus, dataset_identity
 from .inference import ExecutionEvaluator, load_student, predict_records, profile_model
 from .model import ReDiSQLModel
 from .runtime import load_checkpoint, resolve_device, seed_everything
+from .splits import load_training_splits
 from .storage import read_jsonl, write_json, write_jsonl
 from .teacher import FrozenTeacher, tokenizer_identity
 from .training import load_tokenizer, prepare_records, read_dataset, train_model
@@ -29,11 +30,11 @@ def build_parser():
             command.add_argument("--checkpoint", type=Path, required=True)
             command.add_argument("--output", type=Path)
         if name == "prepare":
-            command.add_argument("--split", choices=("train", "dev", "both"), default="both")
+            command.add_argument("--split", choices=("train", "validation", "dev", "both"), default="both", help="Training pool only. dev is an alias for internal validation.")
             command.add_argument("--output", type=Path)
         if name in {"predict", "profile"}:
             command.add_argument("--checkpoint", type=Path, required=True)
-            command.add_argument("--input", type=Path, required=True)
+            command.add_argument("--input", type=Path, help="Defaults to the official development set for final evaluation.")
             command.add_argument("--output", type=Path, required=True)
             command.add_argument("--mode", choices=("student", "execution_rerank", "one_shot"), default="student")
         if name == "evaluate":
@@ -78,8 +79,10 @@ def run(arguments):
         return train_model(config, phase=command, checkpoint=arguments.checkpoint, corpus_path=arguments.corpus)
     if command == "prepare":
         output = arguments.output or Path(config.output_dir) / "prepared"
-        splits = ("train", "dev") if arguments.split == "both" else (arguments.split,)
-        datasets = {split: read_dataset(config, getattr(config.data, split + "_path")) for split in splits}
+        fit, validation, manifest = load_training_splits(config)
+        requested = "validation" if arguments.split == "dev" else arguments.split
+        splits = ("train", "validation") if requested == "both" else (requested,)
+        datasets = {"train": fit, "validation": validation}
         tokenizer = load_tokenizer(config)
         sizes = {}
         for split in splits:
@@ -88,16 +91,19 @@ def run(arguments):
             write_jsonl(output / (split + ".jsonl"), encoded)
             sizes[split] = len(encoded)
         config.save(output / "config.json")
+        write_json(output / "split_manifest.json", manifest)
         tokenizer.save_pretrained(output / "tokenizer")
         return {"output_dir": str(output), "examples": sizes}
     if command == "collect":
         seed_everything(config.training.seed, config.training.deterministic)
         device = resolve_device(config.training.device)
-        raw = read_dataset(config, config.data.train_path)
+        raw, validation, split = load_training_splits(config)
         payload = load_checkpoint(arguments.checkpoint)
         tokenizer = load_tokenizer(config, Path(arguments.checkpoint).parent / "tokenizer")
         if payload.get("epoch") != config.training.warmup_epochs:
             raise ValueError("collection requires the frozen warm-up checkpoint")
+        if payload.get("validation_identity") != dataset_identity(validation):
+            raise ValueError("collection checkpoint internal validation split differs")
         saved = payload["config"]["model"]
         if saved != config.to_dict()["model"]:
             raise ValueError("checkpoint architecture differs from configuration")
@@ -107,13 +113,15 @@ def run(arguments):
         if payload.get("dataset_identity") != dataset_identity(records) or payload.get("tokenizer_identity") != tokenizer_identity(tokenizer):
             raise ValueError("collection checkpoint data or tokenizer differs")
         teacher = FrozenTeacher(config.teacher, tokenizer)
-        _, manifest = collect_corpus(model, tokenizer, teacher, records, config, arguments.output or Path(config.output_dir) / "corpus")
+        output = arguments.output or Path(config.output_dir) / "corpus"
+        _, manifest = collect_corpus(model, tokenizer, teacher, records, config, output)
+        write_json(output / "split_manifest.json", split)
         return manifest["statistics"]
     if command in {"predict", "profile"}:
         device = resolve_device(config.training.device)
         if device.type == "cpu":
             torch.set_num_threads(config.evaluation.cpu_threads)
-        records = read_dataset(config, arguments.input, require_query=False)
+        records = read_dataset(config, arguments.input or config.data.official_dev_path, require_query=False)
         model = load_student(arguments.checkpoint, device)
         config.model = model.config
         tokenizer = load_tokenizer(config, Path(arguments.checkpoint).parent / "tokenizer")
@@ -126,7 +134,7 @@ def run(arguments):
         write_jsonl(arguments.output, predictions)
         return {"predictions": len(predictions), "output": str(arguments.output)}
     if command == "evaluate":
-        records = read_dataset(config, arguments.input or config.data.dev_path)
+        records = read_dataset(config, arguments.input or config.data.official_dev_path)
         predictions = read_jsonl(arguments.predictions)
         result = ExecutionEvaluator(records, config).evaluate(predictions)
         write_json(arguments.output, result)

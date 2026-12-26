@@ -75,7 +75,7 @@ def run(config, tokenizer, records, phase="train", checkpoint=None, teacher=None
     return train_model(
         config, phase=phase, checkpoint=checkpoint,
         tokenizer=tokenizer, teacher=teacher or UniformTeacher(len(tokenizer)),
-        train_records=records, dev_records=records[:1],
+        train_records=records, dev_records=[{**records[0], "id": "internal_validation", "question": "List employee names."}],
     )
 
 
@@ -163,3 +163,86 @@ def test_committed_last_checkpoint_has_its_selected_best_artifacts(database, tok
     assert best["epoch"] == saved["epoch"] == 2
     for name, value in deployed.state_dict().items():
         assert torch.equal(value, saved["model"][name])
+
+
+def test_default_pipeline_separates_fit_validation_and_final_evaluation(database, tokenizer, tmp_path, monkeypatch):
+    from redisql import cli
+    from redisql.splits import load_training_splits
+    from redisql.storage import write_json, read_jsonl
+
+    output = tmp_path / "pipeline"
+    config = training_config(tokenizer, output, epochs=7)
+    config.data.train_path = str(tmp_path / "pool.json")
+    config.data.official_dev_path = str(tmp_path / "official.json")
+    config.training.patience = 3
+    config.evaluation.cpu_threads = 1
+    source = raw_records(database, tokenizer)[0]
+    pool = [{**source, "id": str(i), "question": f"List names {i}"} for i in range(10)]
+    write_json(config.data.train_path, pool)
+    config_path = tmp_path / "source.json"
+    config.save(config_path)
+    fit, validation, partition = load_training_splits(config)
+    assert len(fit) == 8 and len(validation) == 2
+    seen = []
+
+    def predict(student, tokens, records, settings):
+        seen.append([row["id"] for row in records])
+        return [{"dataset": row["dataset"], "id": row["id"], "sql": row["query"]} for row in records]
+
+    monkeypatch.setattr(training, "predict_records", predict)
+    monkeypatch.setattr(cli, "load_tokenizer", lambda *args: tokenizer)
+    monkeypatch.setattr(cli, "FrozenTeacher", lambda *args: UniformTeacher(len(tokenizer)))
+
+    def invoke(name, *args):
+        return cli.run(cli.build_parser().parse_args([name, "--config", str(config_path), *map(str, args)]))
+
+    prepared = invoke("prepare")
+    assert prepared["examples"] == {"train": 8, "validation": 2}
+    fit_ids = [row["id"] for row in fit]
+    validation_ids = [row["id"] for row in validation]
+    assert [row["id"] for row in read_jsonl(output / "prepared/train.jsonl")] == fit_ids
+    assert [row["id"] for row in read_jsonl(output / "prepared/validation.jsonl")] == validation_ids
+    train_model(config, phase="warmup", tokenizer=tokenizer, teacher=UniformTeacher(len(tokenizer)))
+    checkpoint = output / "warmup.pt"
+    corpus = output / "collected"
+    stats = invoke("collect", "--checkpoint", checkpoint, "--output", corpus)
+    assert stats["records"] == 8
+    assert json.loads((corpus / "split_manifest.json").read_text()) == partition
+    result = train_model(config, phase="fit", checkpoint=checkpoint, corpus_path=corpus,
+                         tokenizer=tokenizer, teacher=UniformTeacher(len(tokenizer)))
+    assert json.loads((output / "split_manifest.json").read_text()) == partition
+    assert seen == [validation_ids] * 4
+    assert result["last_epoch"] == 5
+    assert load_checkpoint(output / "best.pt")["epoch"] == 2
+    assert all(r["examples"] == 8 for r in read_jsonl(output / "history.jsonl"))
+    assert not (tmp_path / "official.json").exists()
+    write_json(config.data.official_dev_path, [{**source, "id": "final"}])
+    predictions = output / "predictions.jsonl"
+    invoke("predict", "--checkpoint", output / "student.pt", "--output", predictions)
+    assert [row["id"] for row in read_jsonl(predictions)] == ["final"]
+    metrics = invoke("evaluate", "--predictions", predictions, "--output", output / "metrics.json")
+    assert metrics["count"] == 1
+
+
+def test_resume_rejects_changed_validation_records(database, tokenizer, tmp_path):
+    records = raw_records(database, tokenizer)
+    config = training_config(tokenizer, tmp_path / "resume")
+    run(config, tokenizer, records, phase="warmup")
+    changed = [{**records[0], "id": "internal_validation", "question": "List ages"}]
+    with pytest.raises(ValueError, match="internal validation"):
+        train_model(config, phase="fit", checkpoint=tmp_path / "resume/warmup.pt",
+                    tokenizer=tokenizer, teacher=UniformTeacher(len(tokenizer)),
+                    train_records=records, dev_records=changed)
+
+
+def test_preflight_lists_invalid_references_before_loading_models(database, tokenizer, tmp_path, monkeypatch):
+    config = training_config(tokenizer, tmp_path / "run")
+    records = raw_records(database, tokenizer)
+    records[0]["query"] = "SELECT x FROM unknown_table"
+    records[2]["query"] = "SELECT nope FROM employee"
+    monkeypatch.setattr(training, "load_tokenizer", lambda *_: pytest.fail("unexpected model load"))
+    with pytest.raises(ValueError, match="2 invalid reference SQL records") as error:
+        train_model(config, train_records=records[:2], dev_records=records[2:])
+    assert "fit 0" in str(error.value)
+    assert "internal validation 2" in str(error.value)
+    assert not (tmp_path / "run").exists()

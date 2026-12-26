@@ -55,7 +55,10 @@ class ModelConfig:
 @dataclass
 class DataConfig:
     train_path: str = "data/spider/train_spider.json"
-    dev_path: str = "data/spider/dev.json"
+    official_dev_path: str = "data/spider/dev.json"
+    validation_path: str | None = None
+    split_manifest: str | None = None
+    split_seed: int = 42
     tables_path: str | None = "data/spider/tables.json"
     db_root: str | None = "data/spider/database"
     dataset: str = "spider"
@@ -65,7 +68,9 @@ class DataConfig:
     num_workers: int = 0
 
     def __post_init__(self):
-        _integers(self, ("num_workers",))
+        _integers(self, ("num_workers", "split_seed"))
+        if self.validation_path and self.split_manifest:
+            raise ValueError("use either pre-split files or a row manifest")
         if self.num_workers < 0:
             raise ValueError("num_workers must be nonnegative")
 
@@ -194,6 +199,8 @@ class Config:
             block = value.get(name, {})
             if not isinstance(block, dict):
                 raise ValueError(f"{name} must be an object")
+            if name == "data" and "dev_path" in block:
+                raise ValueError("replace data.dev_path with data.official_dev_path for final evaluation or data.validation_path for a pre-split validation file")
             unknown = set(block) - {f.name for f in fields(kind)}
             if unknown:
                 raise ValueError(f"unknown {name} fields: {sorted(unknown)}")

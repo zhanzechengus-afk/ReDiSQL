@@ -251,7 +251,7 @@ def _resolve_database(db_root, db_id, base):
     return str(paths[0].resolve())
 
 
-def load_records(path, db_root=None, tables_path=None, dataset="spider", require_query=True):
+def load_records(path, db_root=None, tables_path=None, dataset="spider", require_query=True, id_namespace=None):
     path = Path(path).expanduser().resolve()
     raw_records = _read_json_records(path)
     catalog = {}
@@ -283,7 +283,7 @@ def load_records(path, db_root=None, tables_path=None, dataset="spider", require
         if not isinstance(raw, dict):
             raise ValueError("each dataset record must be an object")
         item = copy.deepcopy(raw)
-        item["id"] = str(raw.get("id", raw.get("question_id", f"{dataset}:{index}")))
+        item["id"] = str(raw.get("id", raw.get("question_id", f"{id_namespace or dataset}:{index}")))
         item["dataset"] = str(raw.get("dataset", dataset))
         item["question"] = str(raw.get("question", ""))
         if not item["question"].strip() or item["id"] in seen:
