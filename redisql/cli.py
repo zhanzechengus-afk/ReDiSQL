@@ -3,7 +3,7 @@ import argparse
 import json
 import torch
 import yaml
-from .analysis import audit_summary, paired_summary
+from .analysis import audit_summary, paired_summary, paired_t_holm
 from .config import Config
 from .corpus import check_references, collect_corpus, dataset_identity
 from .experiments import evaluate_predictions, train_replicates
@@ -52,6 +52,16 @@ def build_parser():
             command.add_argument("--input", type=Path, required=True)
             command.add_argument("--output", type=Path, required=True)
         if name == "paired":
+            command.add_argument("--method", choices=("bootstrap", "t-holm-counts", "t-holm-ex", "t-holm-summary"),
+                                 default="bootstrap", help="Bootstrap or two-sided paired t tests for three seeds with individual 95%% CIs and Holm adjustment across four comparisons.")
+            command.description = (
+                "JSONL input. Bootstrap uses dataset, seed, first, second. For both datasets, "
+                "t-holm-counts uses dataset, seed, count (total examples), redisql, soft_kd, kid "
+                "(correct counts). t-holm-ex omits count and takes unrounded EX percentages. "
+                "t-holm-summary uses dataset, baseline (soft_kd or kid), gain_pp (ReDiSQL minus baseline), "
+                "paired_sd_pp (sample SD of the three differences). Set assumed=true on sensitivity inputs. "
+                "Rounded summaries give approximate results."
+            )
             command.add_argument("--input", type=Path, required=True)
             command.add_argument("--output", type=Path, required=True)
     return parser
@@ -185,7 +195,13 @@ def run(arguments):
         write_json(arguments.output, result)
         return result
     if command == "paired":
+        if arguments.input.resolve() == arguments.output.resolve():
+            raise ValueError("paired output must differ from input")
         rows = read_jsonl(arguments.input)
+        if arguments.method != "bootstrap":
+            result = paired_t_holm(rows, arguments.method.removeprefix("t-holm-"))
+            write_json(arguments.output, result)
+            return result
         keys = [(row["dataset"], row["seed"]) for row in rows]
         if len(keys) != len(set(keys)):
             raise ValueError("paired scores need unique dataset/seed pairs")
