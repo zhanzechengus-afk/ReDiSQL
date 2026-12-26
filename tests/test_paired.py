@@ -11,7 +11,7 @@ from redisql.storage import write_jsonl
 def summaries():
     return [
         {"dataset": "spider", "baseline": "soft_kd", "gain_pp": 2.5, "paired_sd_pp": 0.31},
-        {"dataset": "spider", "baseline": "kid", "gain_pp": 1.6, "paired_sd_pp": 0.31, "assumed": True},
+        {"dataset": "spider", "baseline": "kid", "gain_pp": 1.6, "paired_sd_pp": 0.31},
         {"dataset": "wikisql", "baseline": "soft_kd", "gain_pp": 1.4, "paired_sd_pp": 0.31},
         {"dataset": "wikisql", "baseline": "kid", "gain_pp": 0.9, "paired_sd_pp": 0.31},
     ]
@@ -41,7 +41,7 @@ def invoke(tmp_path, capsys, rows, mode):
 
 def test_table_one_summary(tmp_path, capsys, summaries):
     comparisons = invoke(tmp_path, capsys, summaries, "summary")
-    assert [r["assumed"] for r in comparisons] == [False, True, False, False]
+    assert not any(r["assumed"] for r in comparisons)
     for row, bounds in zip(comparisons, [(1.73, 3.27), (0.83, 2.37), (0.63, 2.17), (0.13, 1.67)], strict=True):
         assert row["ci95_pp"] == pytest.approx(bounds, abs=0.005)
     assert [r["p_raw"] for r in comparisons] == pytest.approx([0.0050862634, 0.0122829505, 0.0159534812, 0.0373459767])
@@ -104,7 +104,7 @@ def test_incomplete_family_and_wrong_units(counts, summaries):
 
 
 def test_sensitivity_bound_recalculates_all_four_comparisons(summaries):
-    summaries[1]["paired_sd_pp"] = 0.60
+    summaries[1].update(paired_sd_pp=0.60, assumed=True)
     results = paired_t_holm(summaries, "summary")
     assert results["sensitivity_analysis"]
     assert [round(r["p_holm"], 4) for r in results["comparisons"]] == [0.0203, 0.0747, 0.0479, 0.0747]
