@@ -228,6 +228,10 @@ def _materialize_wikisql(table, db_root):
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+    return table_name, str(db_path), _wiki_schema(table, table_name)
+
+
+def _wiki_schema(table, table_name):
     columns = [
         {
             "name": f"col{index}",
@@ -239,7 +243,7 @@ def _materialize_wikisql(table, db_root):
         }
         for index, header in enumerate(table["header"])
     ]
-    return table_name, str(db_path), normalize_schema({"tables": [{"name": table_name, "columns": columns}]})
+    return normalize_schema({"tables": [{"name": table_name, "columns": columns}]})
 
 
 def _resolve_database(db_root, db_id, base):
@@ -251,7 +255,7 @@ def _resolve_database(db_root, db_id, base):
     return str(paths[0].resolve())
 
 
-def load_records(path, db_root=None, tables_path=None, dataset="spider", require_query=True, id_namespace=None):
+def load_records(path, db_root=None, tables_path=None, dataset="spider", require_query=True, id_namespace=None, need_database=True):
     path = Path(path).expanduser().resolve()
     raw_records = _read_json_records(path)
     catalog = {}
@@ -292,7 +296,7 @@ def load_records(path, db_root=None, tables_path=None, dataset="spider", require
         if isinstance(raw.get("schema"), dict):
             item["schema"] = normalize_schema(raw["schema"])
             item["query"] = raw.get("query", raw.get("SQL", raw.get("sql")))
-            if not raw.get("db_path") and require_query:
+            if not raw.get("db_path") and require_query and need_database:
                 raise ValueError("canonical records require db_path")
             if raw.get("db_path"):
                 database = Path(raw["db_path"]).expanduser()
@@ -301,17 +305,23 @@ def load_records(path, db_root=None, tables_path=None, dataset="spider", require
                 item["db_path"] = str(database.resolve())
             else:
                 item["db_path"] = ""
-        elif "table_id" in raw and isinstance(raw.get("sql"), dict):
+        elif "table_id" in raw and (isinstance(raw.get("sql"), dict) or not require_query):
             table_id = str(raw["table_id"])
             table = raw.get("table", catalog.get(table_id))
-            if table is None or db_root is None:
+            if table is None or (need_database and db_root is None):
                 raise ValueError("WikiSQL requires a table catalog and explicit db_root")
             table = dict(table, id=table_id)
             if table_id not in materialized:
-                materialized[table_id] = _materialize_wikisql(table, db_root)
+                if need_database:
+                    materialized[table_id] = _materialize_wikisql(table, db_root)
+                else:
+                    name = "table_" + re.sub(r"[^A-Za-z0-9_]", "_", table_id)
+                    materialized[table_id] = name, "", _wiki_schema(table, name)
             table_name, item["db_path"], schema = materialized[table_id]
             item["schema"] = copy.deepcopy(schema)
-            item["query"] = _wikisql_query(raw["sql"], table_name, len(table["header"]), table.get("types"))
+            item["query"] = ""
+            if require_query and need_database:
+                item["query"] = _wikisql_query(raw["sql"], table_name, len(table["header"]), table.get("types"))
         else:
             db_id = str(raw.get("db_id", ""))
             if db_id not in catalog:
@@ -319,9 +329,12 @@ def load_records(path, db_root=None, tables_path=None, dataset="spider", require
             item["schema"] = _spider_schema(catalog[db_id])
             item["query"] = raw.get("query", raw.get("SQL"))
             item["db_path"] = _resolve_database(db_root, db_id, path.parent)
-        if item["query"] is None and not require_query:
+        if not require_query:
             item["query"] = ""
-        if not isinstance(item["query"], str) or (require_query and not item["query"].strip()):
+            for name in ("sql", "SQL", "query_toks", "query_toks_no_value", "table"):
+                item.pop(name, None)
+        native_lf = not need_database and dataset == "wikisql" and isinstance(item.get("sql"), dict)
+        if not isinstance(item["query"], str) or (require_query and not native_lf and not item["query"].strip()):
             raise ValueError("record query must be a nonempty SQL string")
         result.append(item)
     return result

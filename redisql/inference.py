@@ -5,6 +5,7 @@ import time
 import numpy as np
 import torch
 from .config import ModelConfig
+from .constraints import SQLConstraint
 from .data import collate_records, encode_record
 from .model import ReDiSQLModel
 from .runtime import autocast_context, load_checkpoint, synchronize
@@ -26,9 +27,10 @@ def load_student(path, device="cpu"):
 def predict_encoded(model, tokenizer, records, config, mode="student", teacher=None):
     if not records:
         return []
-    if mode not in {"student", "execution_rerank", "one_shot"}:
+    if mode not in {"student", "constrained", "execution_rerank", "one_shot"}:
         raise ValueError("unknown prediction mode")
-    if mode != "student" and any(not record.get("db_path") for record in records):
+    uses_execution = mode in {"execution_rerank", "one_shot"}
+    if uses_execution and any(not record.get("db_path") for record in records):
         raise ValueError("database paths are required for execution-based inference")
     device = next(model.parameters()).device
     batch = collate_records(records, model.config.pad_token_id)
@@ -47,7 +49,8 @@ def predict_encoded(model, tokenizer, records, config, mode="student", teacher=N
                         break
                 sqls.append(chosen)
         else:
-            values = model.generate(inputs, mask, max_new_tokens=model.config.max_output_length, num_beams=config.evaluation.num_beams)
+            options = {"constraint": SQLConstraint(tokenizer)} if mode == "constrained" else {}
+            values = model.generate(inputs, mask, max_new_tokens=model.config.max_output_length, num_beams=config.evaluation.num_beams, **options)
             sqls = [tokenizer.decode(row[1:].tolist(), skip_special_tokens=True).strip() for row in values]
     predictions = []
     for record, sql in zip(records, sqls):
@@ -61,7 +64,7 @@ def predict_encoded(model, tokenizer, records, config, mode="student", teacher=N
                 proposal = teacher.repair(record["question"], record["schema_text"], sql, failure)
                 if validate_sql(proposal, record["schema"], record["db_path"], timeout=config.evaluation.timeout, require_denotation=False)["ok"]:
                     sql = proposal
-        predictions.append({"id": str(record["id"]), "dataset": record["dataset"], "sql": sql, "teacher_called": called, "execution_used": mode != "student"})
+        predictions.append({"id": str(record["id"]), "dataset": record["dataset"], "sql": sql, "teacher_called": called, "execution_used": uses_execution})
     return predictions
 
 
@@ -91,10 +94,17 @@ class ExecutionEvaluator:
             raise ValueError("evaluation requires database paths")
         if config.evaluation.official_evaluator:
             path = Path(config.evaluation.official_evaluator).resolve(strict=True)
-            sys.path.insert(0, str(path.parent))
             specification = importlib.util.spec_from_file_location("redisql_external_evaluator", path)
+            if not specification or not specification.loader:
+                raise ValueError("expected a Python execution evaluator")
             module = importlib.util.module_from_spec(specification)
-            specification.loader.exec_module(module)
+            sys.path.insert(0, str(path.parent))
+            try:
+                specification.loader.exec_module(module)
+            except ImportError as exc:
+                raise ValueError(f"missing execution evaluator dependency: {exc}") from exc
+            finally:
+                sys.path.remove(str(path.parent))
             if not hasattr(module, "eval_exec_match"):
                 raise ValueError("official evaluator must expose eval_exec_match")
             if hasattr(module, "TIMEOUT"):

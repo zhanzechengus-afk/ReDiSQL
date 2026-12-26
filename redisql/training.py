@@ -44,8 +44,8 @@ def load_tokenizer(config, directory=None):
     return tokenizer
 
 
-def read_dataset(config, path, require_query=True):
-    return load_records(path, db_root=config.data.db_root, tables_path=config.data.tables_path, dataset=config.data.dataset, require_query=require_query)
+def read_dataset(config, path, require_query=True, need_database=True):
+    return load_records(path, db_root=config.data.db_root, tables_path=config.data.tables_path, dataset=config.data.dataset, require_query=require_query, need_database=need_database)
 
 
 def prepare_records(config, records, tokenizer):
@@ -369,7 +369,7 @@ def train_model(config, phase="train", checkpoint=None, corpus_path=None, tokeni
                 break
         def finish():
             elapsed = time.perf_counter() - started
-            summary = {"output_dir": str(output), "phase": phase, "start_epoch": start, "last_epoch": epoch, "resumed_from": str(checkpoint) if checkpoint else None, "checkpoint": str(output / ("warmup.pt" if phase == "warmup" else "best.pt")), "selection_split": "internal_validation", "fit_examples": len(records), "validation_examples": len(validation), "best_execution_accuracy": best, "global_step": global_step, "wall_time_seconds": elapsed, "training_process_gpu_hours": elapsed * runtime.world_size / 3600 if runtime.device.type == "cuda" else 0.0, "gpu_hour_scope": "training_worker_devices", "teacher_service_gpu_hours": None, "database_cpu_core_hours": None}
+            summary = {"output_dir": str(output), "seed": config.training.seed, "phase": phase, "start_epoch": start, "last_epoch": epoch, "resumed_from": str(checkpoint) if checkpoint else None, "checkpoint": str(output / ("warmup.pt" if phase == "warmup" else "best.pt")), "selection_split": "internal_validation", "fit_examples": len(records), "validation_examples": len(validation), "best_execution_accuracy": best, "global_step": global_step, "wall_time_seconds": elapsed, "training_process_gpu_hours": elapsed * runtime.world_size / 3600 if runtime.device.type == "cuda" else 0.0, "gpu_hour_scope": "training_worker_devices", "teacher_service_gpu_hours": None, "database_cpu_core_hours": None}
             write_json(output / "training_summary.json", summary)
             return summary
         return on_master(runtime, finish)

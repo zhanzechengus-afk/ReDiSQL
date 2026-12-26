@@ -4,6 +4,7 @@ from itertools import combinations
 from pathlib import Path
 
 from .data import load_records
+from .spider import correct_training_references
 from .storage import file_fingerprint
 
 
@@ -80,9 +81,13 @@ def load_training_splits(config):
         manifest = _partition(data, len(pool), digest)
         fit = [pool[i] for i in manifest["fit_rows"]]
         validation = [pool[i] for i in manifest["validation_rows"]]
+    corrections = correct_training_references(fit, validation) if data.dataset == "spider" else []
+    if manifest.get("reference_corrections", corrections) != corrections:
+        raise ValueError("reference corrections differ from the split manifest")
     train_keys, validation_keys = _question_keys(fit), _question_keys(validation)
     manifest.update(
         fit=len(fit), validation=len(validation),
+        reference_corrections=corrections,
         shared_internal_question_groups=len(train_keys & validation_keys),
         shared_internal_databases_or_tables=len({k[0] for k in train_keys} & {k[0] for k in validation_keys}),
     )

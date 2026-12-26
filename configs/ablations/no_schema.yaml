@@ -1,5 +1,7 @@
 {
   "training": {
+    "seed": 4,
+    "seeds": [4, 28, 58],
     "schema_weight": 0.0,
     "warmup_epochs": 10,
     "selection_start_epoch": 11

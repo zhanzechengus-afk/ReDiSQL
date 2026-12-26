@@ -5,8 +5,9 @@ import torch
 import yaml
 from .analysis import audit_summary, paired_summary
 from .config import Config
-from .corpus import collect_corpus, dataset_identity
-from .inference import ExecutionEvaluator, load_student, predict_records, profile_model
+from .corpus import check_references, collect_corpus, dataset_identity
+from .experiments import evaluate_predictions, train_replicates
+from .inference import load_student, predict_records, profile_model
 from .model import ReDiSQLModel
 from .runtime import load_checkpoint, resolve_device, seed_everything
 from .splits import load_training_splits
@@ -19,13 +20,17 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="redisql")
     parser.add_argument("--version", action="version", version="ReDiSQL 0.1.0")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("parameters", "prepare", "warmup", "collect", "fit", "train", "predict", "evaluate", "profile", "audit", "paired"):
+    for name in ("parameters", "preflight", "prepare", "warmup", "collect", "fit", "train", "predict", "evaluate", "profile", "audit", "paired"):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path)
         command.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
         if name in {"train", "warmup", "fit"}:
             command.add_argument("--checkpoint", "--resume", type=Path, required=name == "fit")
             command.add_argument("--corpus", type=Path)
+        if name == "train":
+            command.add_argument("--all-seeds", action="store_true", help="Run training.seeds on the same split, saving each run under seed-N.")
+        if name == "preflight":
+            command.add_argument("--output", type=Path, help="Optional reusable split manifest including reference corrections.")
         if name == "collect":
             command.add_argument("--checkpoint", type=Path, required=True)
             command.add_argument("--output", type=Path)
@@ -33,12 +38,14 @@ def build_parser():
             command.add_argument("--split", choices=("train", "validation", "dev", "both"), default="both", help="Training pool only. dev is an alias for internal validation.")
             command.add_argument("--output", type=Path)
         if name in {"predict", "profile"}:
-            command.add_argument("--checkpoint", type=Path, required=True)
+            command.add_argument("--checkpoint", type=Path, required=True, help="Path to the checkpoint. Use {seed} in both checkpoint and output paths to process all training seeds.")
             command.add_argument("--input", type=Path, help="Defaults to the official development set for final evaluation.")
             command.add_argument("--output", type=Path, required=True)
-            command.add_argument("--mode", choices=("student", "execution_rerank", "one_shot"), default="student")
+            command.add_argument("--mode", choices=("student", "constrained", "execution_rerank", "one_shot"), default="student")
         if name == "evaluate":
-            command.add_argument("--predictions", type=Path, required=True)
+            command.add_argument("--predictions", type=Path, required=True, help="Prediction JSONL. A {seed} in the path evaluates all training seeds and reports sample SDs.")
+            command.add_argument("--metrics", "--metric", nargs="+", choices=("ex", "em", "lf", "all"), default=["ex"], help="EX, Spider EM, WikiSQL LF, or all metrics for the configured dataset.")
+            command.add_argument("--spider-evaluator", type=Path, help="Spider evaluation.py or its directory for EM. Install .[spider] and run python -m nltk.downloader punkt_tab.")
             command.add_argument("--input", type=Path)
             command.add_argument("--output", type=Path, required=True)
         if name == "audit":
@@ -68,6 +75,20 @@ def configured(arguments):
     return Config.from_dict(value)
 
 
+def _predict(config, records, device, checkpoint, output, mode, command):
+    model = load_student(checkpoint, device)
+    config.model = model.config
+    tokenizer = load_tokenizer(config, checkpoint.parent / "tokenizer")
+    teacher = FrozenTeacher(config.teacher, tokenizer) if mode == "one_shot" else None
+    if command == "profile":
+        result = profile_model(model, tokenizer, records, config, mode, teacher)
+        write_json(output, result)
+        return result
+    predictions = predict_records(model, tokenizer, records, config, mode, teacher)
+    write_jsonl(output, predictions)
+    return {"predictions": len(predictions), "output": str(output)}
+
+
 def run(arguments):
     config = configured(arguments)
     command = arguments.command
@@ -75,6 +96,20 @@ def run(arguments):
         with torch.device("meta"):
             model = ReDiSQLModel(config.model, auxiliary=True)
         return model.parameter_counts()
+    if command == "preflight":
+        fit, validation, manifest = load_training_splits(config)
+        check_references(fit, config, validation)
+        if arguments.output:
+            inputs = (config.data.train_path, config.data.validation_path, config.data.official_dev_path, config.data.tables_path)
+            if arguments.output.resolve() in {Path(p).expanduser().resolve() for p in inputs if p}:
+                raise ValueError("use a separate output path for the manifest")
+            write_json(arguments.output, manifest)
+        return {"dataset": config.data.dataset, "fit": len(fit), "validation": len(validation),
+                "corrections": [row["id"] for row in manifest["reference_corrections"]]}
+    if command == "train" and arguments.all_seeds:
+        if arguments.checkpoint or arguments.corpus:
+            raise ValueError("--all-seeds requires fresh training with a separate corpus per seed")
+        return train_replicates(config)
     if command in {"warmup", "train", "fit"}:
         return train_model(config, phase=command, checkpoint=arguments.checkpoint, corpus_path=arguments.corpus)
     if command == "prepare":
@@ -121,24 +156,30 @@ def run(arguments):
         device = resolve_device(config.training.device)
         if device.type == "cpu":
             torch.set_num_threads(config.evaluation.cpu_threads)
-        records = read_dataset(config, arguments.input or config.data.official_dev_path, require_query=False)
-        model = load_student(arguments.checkpoint, device)
-        config.model = model.config
-        tokenizer = load_tokenizer(config, Path(arguments.checkpoint).parent / "tokenizer")
-        teacher = FrozenTeacher(config.teacher, tokenizer) if arguments.mode == "one_shot" else None
-        if command == "profile":
-            result = profile_model(model, tokenizer, records, config, arguments.mode, teacher)
-            write_json(arguments.output, result)
-            return result
-        predictions = predict_records(model, tokenizer, records, config, arguments.mode, teacher)
-        write_jsonl(arguments.output, predictions)
-        return {"predictions": len(predictions), "output": str(arguments.output)}
+        source = arguments.input or config.data.official_dev_path
+        records = read_dataset(config, source, require_query=False, need_database=arguments.mode in {"one_shot", "execution_rerank"})
+        paths = (str(arguments.checkpoint), str(arguments.output))
+        expand = ["{seed}" in path for path in paths]
+        if any(expand) and not all(expand):
+            raise ValueError("include {seed} in both checkpoint and output paths")
+        seeds = config.training.seeds if all(expand) else (None,)
+        runs = []
+        for seed in seeds:
+            checkpoint, output = [Path(path.replace("{seed}", str(seed))) for path in paths]
+            if output.resolve() in {checkpoint.resolve(), Path(source).resolve()}:
+                raise ValueError("prediction output must differ from checkpoint and input")
+            summary = _predict(config, records, device, checkpoint, output, arguments.mode, command)
+            if seed is None:
+                return summary
+            runs.append({"seed": seed, **summary})
+        return {"runs": runs}
     if command == "evaluate":
-        records = read_dataset(config, arguments.input or config.data.official_dev_path)
-        predictions = read_jsonl(arguments.predictions)
-        result = ExecutionEvaluator(records, config).evaluate(predictions)
-        write_json(arguments.output, result)
-        return {key: value for key, value in result.items() if key != "outcomes"}
+        source = arguments.input or config.data.official_dev_path
+        if arguments.output.resolve() == Path(source).resolve():
+            raise ValueError("evaluation output must differ from input")
+        records = read_dataset(config, source, need_database=set(arguments.metrics) != {"lf"})
+        return evaluate_predictions(config, records, arguments.predictions, arguments.output,
+                                    arguments.metrics, arguments.spider_evaluator)
     if command == "audit":
         result = audit_summary(read_jsonl(arguments.input))
         write_json(arguments.output, result)

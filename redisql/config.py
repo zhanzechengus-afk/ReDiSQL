@@ -93,7 +93,8 @@ class TeacherConfig:
 @dataclass
 class TrainingConfig:
     method: str = "redisql"
-    seed: int = 42
+    seed: int = 4
+    seeds: tuple[int, ...] = (4, 28, 58)
     epochs: int = 20
     warmup_epochs: int = 10
     selection_start_epoch: int = 11
@@ -125,6 +126,13 @@ class TrainingConfig:
 
     def __post_init__(self):
         _integers(self, ("seed", "epochs", "warmup_epochs", "selection_start_epoch", "batch_size", "effective_batch_size", "patience", "max_schema_negatives"))
+        if not isinstance(self.seeds, (tuple, list)) or len(self.seeds) < 2:
+            raise ValueError("seeds must contain at least two training seeds")
+        if any(type(seed) is not int or not 0 <= seed < 2**32 for seed in self.seeds):
+            raise ValueError("seeds must be unsigned 32-bit integers")
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ValueError("training seeds must be distinct")
+        self.seeds = tuple(self.seeds)
         _floats(self, ("learning_rate", "epsilon", "weight_decay", "warmup_ratio", "gradient_clip", "temperature", "kd_weight", "repair_weight", "schema_weight", "ast_weight", "identifier_weight", "kid_mask_rate"))
         try:
             self.betas = tuple(float(value) for value in self.betas)
@@ -154,7 +162,7 @@ class TrainingConfig:
             raise ValueError("invalid optimizer settings")
         if not 0 <= self.warmup_ratio <= 1 or self.max_schema_negatives < 0:
             raise ValueError("invalid warmup ratio or negative count")
-        if self.dtype not in {"float32", "float16", "bfloat16"} or self.seed < 0:
+        if self.dtype not in {"float32", "float16", "bfloat16"} or not 0 <= self.seed < 2**32:
             raise ValueError("invalid training dtype or seed")
 
 

@@ -7,7 +7,8 @@ data:
   db_root: data/wikisql/databases
 training:
   method: redisql
-  seed: 42
+  seed: 4
+  seeds: [4, 28, 58]
   warmup_epochs: 10
   selection_start_epoch: 11
 output_dir: runs/wikisql

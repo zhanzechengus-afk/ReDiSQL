@@ -18,6 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]
+spider = ["nltk>=3.9.1,<4", "sqlparse>=0.5,<1", "tqdm>=4,<5"]
 
 [project.scripts]
 redisql = "redisql.cli:main"

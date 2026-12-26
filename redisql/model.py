@@ -135,7 +135,7 @@ class ReDiSQLModel(nn.Module):
 
     @torch.no_grad()
     def generate(self, input_ids, attention_mask=None, max_new_tokens=None,
-                 num_beams=1):
+                 num_beams=1, constraint=None):
         if num_beams < 1 or num_beams > self.config.vocab_size:
             raise ValueError("num_beams must be between 1 and vocab_size")
         max_new_tokens = (
@@ -150,12 +150,12 @@ class ReDiSQLModel(nn.Module):
         self.eval()
         try:
             memory = self.encode(input_ids, attention_mask)
-            if num_beams == 1:
+            if num_beams == 1 and constraint is None:
                 return self._greedy(memory, attention_mask, max_new_tokens)
             sequences = [
                 self._beam_search(
                     memory[i:i + 1], attention_mask[i:i + 1],
-                    max_new_tokens, num_beams
+                    max_new_tokens, num_beams, constraint=constraint
                 )
                 for i in range(input_ids.shape[0])
             ]
@@ -224,7 +224,7 @@ class ReDiSQLModel(nn.Module):
             self.train(was_training)
 
     def _beam_search(self, memory, attention_mask, max_new_tokens, num_beams,
-                     return_all=False):
+                     return_all=False, constraint=None):
         sequence = torch.full(
             (1,), self.config.bos_token_id, dtype=torch.long, device=memory.device
         )
@@ -239,9 +239,13 @@ class ReDiSQLModel(nn.Module):
                     tokens.unsqueeze(0), memory, attention_mask,
                     decoder_attention_mask=tokens.unsqueeze(0).ne(self.config.pad_token_id),
                 )
-                log_probs = self._generation_log_probs(states[:, -1])
-                values, indices = log_probs.topk(num_beams, dim=-1)
-                for value, index in zip(values[0].tolist(), indices[0].tolist()):
+                log_probs = self._generation_log_probs(states[:, -1])[0]
+                if constraint is None:
+                    values, indices = log_probs.topk(num_beams)
+                    options = zip(values.tolist(), indices.tolist())
+                else:
+                    options = constraint.candidates(tokens[1:].tolist(), log_probs, num_beams)
+                for value, index in options:
                     if not math.isfinite(value):
                         continue
                     child = torch.cat([tokens, tokens.new_tensor([index])])
@@ -252,6 +256,11 @@ class ReDiSQLModel(nn.Module):
             beams = candidates[:num_beams]
             if all(item[2] for item in beams):
                 break
+        if constraint is not None:
+            for _, tokens, finished in beams:
+                if finished or constraint.complete(tokens[1:].tolist()):
+                    return tokens
+            return sequence
         if return_all:
             return [
                 {"input_ids": tokens.tolist(), "score": float(score)}

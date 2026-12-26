@@ -1,5 +1,7 @@
 {
   "training": {
+    "seed": 4,
+    "seeds": [4, 28, 58],
     "method": "sft",
     "warmup_epochs": 10,
     "selection_start_epoch": 11
